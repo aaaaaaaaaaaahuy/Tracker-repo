@@ -206,6 +206,7 @@ textarea.dtx{width:100%;min-height:96px;resize:none;overflow:hidden;line-height:
 .sleepg{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:6px}
 .sleepg label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--mute)}
 .sleepg input{width:100%;padding:8px 10px}
+.sleepg input.bad{outline:2px solid #d9534f}
 .qs{display:grid;grid-template-columns:repeat(10,1fr);gap:4px;margin-top:12px}
 .qs button{height:32px;border-radius:50%;border:1px solid var(--line);background:var(--s2);font-size:13px;padding:0}
 .qs button.on{background:var(--acc);color:var(--acc-ink);border-color:var(--acc);font-weight:700}
@@ -439,6 +440,33 @@ function parseRemote(json) {
   if (!o || typeof o !== 'object' || Array.isArray(o)) throw new Error('данные в облаке повреждены');
   return o;
 }
+function meaningfulSleep(x) {
+  if (!x || typeof x !== 'object') return false;
+  if (x.out || x.q || x.nap) return true;
+  var i = String(x.in || '').trim();
+  return !!i && i !== '00:00';
+}
+function dataScore(d) {
+  if (!d || typeof d !== 'object') return 0;
+  var n = 0;
+  ['work', 'rest', 'marks', 'diary', 'grat', 'conc'].forEach(function (k) {
+    if (d[k] && typeof d[k] === 'object' && !Array.isArray(d[k])) n += Object.keys(d[k]).length;
+  });
+  ['drops', 'fin', 'habits', 'goals', 'processes', 'counters'].forEach(function (k) {
+    if (Array.isArray(d[k])) n += d[k].length;
+  });
+  if (d.sleep && typeof d.sleep === 'object' && !Array.isArray(d.sleep)) {
+    Object.keys(d.sleep).forEach(function (k) { if (meaningfulSleep(d.sleep[k])) n++; });
+  }
+  return n;
+}
+function hasRealData(d) { return dataScore(d) > 0; }
+function syncResolve(remote, baseAt, dirty, localT, localReal, remoteReal) {
+  var act = syncDecision(remote, baseAt, dirty, localT);
+  if (act === 'push' && remoteReal && !localReal) return 'adopt';
+  if (act === 'adopt' && localReal && !remoteReal) return 'push';
+  return act;
+}
 // SYNC-CORE END
 
 function loadSyncCfg() {
@@ -453,7 +481,7 @@ function loadSyncCfg() {
     }
   } catch (e) {}
   if (!syncCfg) syncState = 'local';
-  if (syncCfg && hasData() && S.t > (Number(syncCfg.pushedT) || 0)) syncDirty = true;
+  if (syncCfg && hasRealData(S) && S.t > (Number(syncCfg.pushedT) || 0)) syncDirty = true;
 }
 function saveSyncCfg() {
   try {
@@ -528,7 +556,7 @@ function syncConnect() {
     return;
   }
   syncCfg = { token: token, gistId: '', baseAt: '', pushedT: 0 };
-  syncDirty = hasData();
+  syncDirty = hasRealData(S);
   syncState = 'connecting'; syncMsg = '';
   saveSyncCfg(); paintSync();
   ghFetch('GET', '/gists?per_page=100').then(function (list) {
@@ -550,6 +578,17 @@ function syncDisconnect() {
   saveSyncCfg();
   render();
 }
+function syncAdoptRemote(obj, at) {
+  S = norm(obj, true);
+  S.t = Number(obj.t) || S.t || Date.now();
+  saveErr = '';
+  try { localStorage.setItem(KEY, JSON.stringify(S)); }
+  catch (e) { saveErr = 'Не сохраняется на этом устройстве: сделай «Экспорт», пока данные в памяти.'; }
+  syncCfg.baseAt = at; syncCfg.pushedT = S.t; saveSyncCfg();
+  syncDirty = false; syncState = 'ok'; syncMsg = '';
+  render();
+  paintSync();
+}
 function syncHandleRemote(g) {
   var at = g.updated_at || '';
   var f = g.files && g.files[GIST_FILE];
@@ -558,7 +597,7 @@ function syncHandleRemote(g) {
   if (json) {
     try { obj = parseRemote(json); } catch (e) { syncBusy = false; syncFail(e); return; }
     remote = { updated_at: at, t: Number(obj.t) || 0 };
-    act = syncDecision(remote, syncCfg.baseAt, syncDirty, S.t);
+    act = syncResolve(remote, syncCfg.baseAt, syncDirty, S.t, hasRealData(S), hasRealData(obj));
   } else {
     act = 'create';
   }
@@ -566,18 +605,7 @@ function syncHandleRemote(g) {
     if (!syncDirty) syncCfg.pushedT = S.t;
     syncCfg.baseAt = at; saveSyncCfg(); syncOk(); return;
   }
-  if (act === 'adopt') {
-    S = norm(obj, true);
-    S.t = Number(obj.t) || S.t || Date.now();
-    saveErr = '';
-    try { localStorage.setItem(KEY, JSON.stringify(S)); }
-    catch (e) { saveErr = 'Не сохраняется на этом устройстве: сделай «Экспорт», пока данные в памяти.'; }
-    syncCfg.baseAt = at; syncCfg.pushedT = S.t; saveSyncCfg();
-    syncDirty = false; syncState = 'ok'; syncMsg = '';
-    render();
-    paintSync();
-    return;
-  }
+  if (act === 'adopt') { syncAdoptRemote(obj, at); return; }
   if (act === 'create') {
     syncDirty = true;
   } else if (syncDirty) {
@@ -617,9 +645,30 @@ function syncPull(force) {
     return syncHandleRemote(g);
   }).catch(function (e) { syncBusy = false; if (!syncCfg) return; syncFail(e); }).then(function () { syncBusy = false; });
 }
+function syncPushGuard() {
+  syncBusy = true;
+  return ghFetch('GET', '/gists/' + syncCfg.gistId).then(function (g) {
+    syncBusy = false;
+    if (!syncCfg) return;
+    if (!g || g.status === 404) { syncCfg.gistId = ''; syncCfg.baseAt = ''; saveSyncCfg(); return syncPush(); }
+    if (Array.isArray(g)) throw new Error('HTTP 500');
+    var f = g.files && g.files[GIST_FILE];
+    var json = f && typeof f.content === 'string' ? f.content : '';
+    if (json) {
+      var obj;
+      try { obj = parseRemote(json); } catch (e) { syncFail(e); return; }
+      if (hasRealData(obj)) {
+        syncAdoptRemote(obj, g.updated_at || '');
+        return;
+      }
+    }
+    return syncPush();
+  }).catch(function (e) { syncBusy = false; if (syncCfg) syncFail(e); });
+}
 function syncPush() {
   if (!syncCfg || !syncCfg.token) return Promise.resolve();
   if (syncBusy) { syncDirty = true; clearTimeout(syncTimer); syncTimer = setTimeout(syncPush, 1500); return Promise.resolve(); }
+  if (syncCfg.gistId && !hasRealData(S)) return syncPushGuard();
   syncBusy = true;
   syncState = 'busy'; paintSync();
   var sentT = S.t;
@@ -898,6 +947,45 @@ function del(id, list) {
 function numField(val, label, onset) {
   var i = h('input', { type: 'number', inputmode: 'decimal', value: val == null ? '' : val, 'aria-label': label,
     onchange: function () { var v = parseFloat(i.value); onset(isNaN(v) ? null : v); save(); } });
+  return i;
+}
+function timeField(val, label, onset) {
+  var prev = val ? String(val) : '';
+  function parseVal(s) {
+    s = String(s || '').trim();
+    if (!s) return '';
+    var h, mi;
+    if (s.indexOf(':') >= 0) {
+      var p = s.split(':');
+      if (p.length !== 2 || !/^\d{1,2}$/.test(p[0]) || !/^\d{0,2}$/.test(p[1])) return null;
+      h = +p[0]; mi = p[1] === '' ? 0 : +p[1];
+    } else {
+      if (!/^\d{1,4}$/.test(s)) return null;
+      if (s.length <= 2) { h = +s; mi = 0; }
+      else if (s.length === 3) { h = +s[0]; mi = +s.slice(1); }
+      else { h = +s.slice(0, 2); mi = +s.slice(2); }
+    }
+    if (h > 23 || mi > 59) return null;
+    return pad(h) + ':' + pad(mi);
+  }
+  var i = h('input', { type: 'text', inputmode: 'numeric', maxlength: '5', placeholder: 'ЧЧ:ММ', autocomplete: 'off', value: prev, 'aria-label': label,
+    oninput: function () {
+      var atEnd = i.selectionStart === i.value.length;
+      i.value = i.value.replace(/[^\d:]/g, '');
+      if (atEnd) { try { i.setSelectionRange(i.value.length, i.value.length); } catch (e) {} }
+    },
+    onkeydown: function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); i.blur(); } },
+    onblur: function () {
+      var v = parseVal(i.value);
+      if (v == null) {
+        i.value = prev; i.classList.add('bad');
+        setTimeout(function () { i.classList.remove('bad'); }, 1200);
+        return;
+      }
+      i.value = v;
+      if (v === '') { if (prev) { prev = ''; onset(''); } return; }
+      if (v !== prev) { prev = v; onset(v); }
+    } });
   return i;
 }
 
@@ -1208,12 +1296,15 @@ function sleepBlock(sel) {
   var x = S.sleep[sel] || {};
   function upd(f, v) {
     var o = Object.assign({}, S.sleep[sel]);
-    if (v === '' || v == null) delete o[f]; else o[f] = v;
+    var old = o[f] == null ? '' : o[f];
+    var nv = v == null ? '' : v;
+    if (String(old) === String(nv)) return;
+    if (nv === '') delete o[f]; else o[f] = nv;
     if (Object.keys(o).length) S.sleep[sel] = o; else delete S.sleep[sel];
     save(); render();
   }
-  var bi = h('input', { type: 'time', value: x.in || '', 'aria-label': 'Лёг', onchange: function () { upd('in', bi.value); } });
-  var wi = h('input', { type: 'time', value: x.out || '', 'aria-label': 'Встал', onchange: function () { upd('out', wi.value); } });
+  var bi = timeField(x.in || '', 'Лёг (ЧЧ:ММ)', function (v) { upd('in', v); });
+  var wi = timeField(x.out || '', 'Встал (ЧЧ:ММ)', function (v) { upd('out', v); });
   var ni = h('input', { type: 'number', inputmode: 'numeric', min: '0', step: '15', value: x.nap ? String(x.nap) : '', placeholder: '0', 'aria-label': 'Дневной сон, минут',
     onchange: function () { var v = parseInt(ni.value, 10); upd('nap', isNaN(v) || v <= 0 ? '' : v); } });
   var qs = h('div', { class: 'qs' });
